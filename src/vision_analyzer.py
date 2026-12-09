@@ -256,6 +256,7 @@ IMPORTANT:
 
 # -------------------- Gemini request --------------------
 
+
 def _call_gemini(image_b64, prompt):
     api_key = _get_api_key()
 
@@ -304,26 +305,83 @@ def _call_gemini(image_b64, prompt):
     )
 
     try:
-        with urllib.request.urlopen(request, timeout=API_TIMEOUT) as response:
+        with urllib.request.urlopen(
+            request,
+            timeout=API_TIMEOUT
+        ) as response:
             result = json.loads(response.read().decode("utf-8"))
 
+        # Check whether Gemini returned any candidates.
         candidates = result.get("candidates", [])
 
         if not candidates:
+            feedback = result.get("promptFeedback", {})
+            block_reason = feedback.get("blockReason", "Unknown")
+
             return {
                 "ok": False,
                 "error_type": "bad_response",
-                "error": "Gemini returned no analysis. Please try another image."
+                "error": (
+                    "Gemini returned no analysis. "
+                    f"Block reason: {block_reason}"
+                )
             }
 
-        parts = candidates[0].get("content", {}).get("parts", [])
-        answer = "".join(p.get("text", "") for p in parts)
+        candidate = candidates[0]
 
-        # Remove accidental Markdown fences.
-        answer = re.sub(r"^```(?:json)?\s*", "", answer.strip())
-        answer = re.sub(r"\s*```$", "", answer)
+        finish_reason = candidate.get(
+            "finishReason",
+            "Unknown"
+        )
 
-        data = json.loads(answer)
+        parts = candidate.get(
+            "content", {}
+        ).get("parts", [])
+
+        # Extract text safely.
+        answer = "".join(
+            part.get("text", "")
+            for part in parts
+            if isinstance(part, dict)
+        )
+
+        if not answer.strip():
+            return {
+                "ok": False,
+                "error_type": "bad_response",
+                "error": (
+                    "Gemini returned empty text. "
+                    f"Finish reason: {finish_reason}"
+                )
+            }
+
+        # Remove Markdown JSON fences if present.
+        answer = re.sub(
+            r"^```(?:json)?\s*",
+            "",
+            answer.strip()
+        )
+
+        answer = re.sub(
+            r"\s*```$",
+            "",
+            answer
+        )
+
+        # Parse JSON.
+        try:
+            data = json.loads(answer)
+
+        except json.JSONDecodeError:
+            return {
+                "ok": False,
+                "error_type": "bad_response",
+                "error": (
+                    "Gemini returned text that was not valid JSON. "
+                    f"Finish reason: {finish_reason}. "
+                    f"Response preview: {answer[:300]}"
+                )
+            }
 
         if not isinstance(data, dict):
             raise ValueError("Expected JSON object")
@@ -338,48 +396,93 @@ def _call_gemini(image_b64, prompt):
 
     except urllib.error.HTTPError as exc:
         try:
-            detail = json.loads(exc.read().decode("utf-8"))
-            message = detail.get("error", {}).get("message", "")
+            detail = json.loads(
+                exc.read().decode("utf-8")
+            )
+
+            message = detail.get(
+                "error", {}
+            ).get("message", "")
+
         except Exception:
             message = ""
 
         if exc.code == 400:
-            error = "Gemini rejected the request. Check the image and request settings."
+            error = (
+                "Gemini rejected the request. "
+                f"Details: {message[:250]}"
+            )
             kind = "bad_request"
+
         elif exc.code == 403:
-            error = "Gemini API access was denied. Check your API key and permissions."
+            error = (
+                "Gemini API access was denied. "
+                "Check your API key and permissions."
+            )
             kind = "auth"
+
         elif exc.code == 404:
-            error = f"Gemini model '{GEMINI_MODEL}' was not found or is unavailable."
+            error = (
+                f"Gemini model '{GEMINI_MODEL}' "
+                "was not found or is unavailable."
+            )
             kind = "model"
+
         elif exc.code == 429:
-            error = "Gemini rate limit reached. Wait a moment and retry."
+            error = (
+                "Gemini rate limit reached. "
+                "Wait a moment and retry."
+            )
             kind = "rate_limit"
-        else:
-            error = f"Gemini API error (HTTP {exc.code}). {message[:250]}"
+
+        elif exc.code == 503:
+            error = (
+                "Gemini is temporarily overloaded (HTTP 503). "
+                "Please try again later."
+            )
             kind = "api_status"
 
-        return {"ok": False, "error": error, "error_type": kind}
+        else:
+            error = (
+                f"Gemini API error (HTTP {exc.code}). "
+                f"{message[:250]}"
+            )
+            kind = "api_status"
+
+        return {
+            "ok": False,
+            "error": error,
+            "error_type": kind
+        }
 
     except (TimeoutError, urllib.error.URLError):
         return {
             "ok": False,
             "error_type": "connection",
-            "error": "Could not connect to Gemini. Check your internet connection."
+            "error": (
+                "Could not connect to Gemini. "
+                "Check your internet connection."
+            )
         }
 
     except (json.JSONDecodeError, ValueError, KeyError, TypeError):
         return {
             "ok": False,
             "error_type": "bad_response",
-            "error": "Gemini returned an unexpected response. Please try again."
+            "error": (
+                "Gemini returned an unexpected response. "
+                "Please try again."
+            )
         }
 
-    except Exception:
+    except Exception as exc:
         return {
             "ok": False,
             "error_type": "unknown",
-            "error": "An unexpected error occurred during image analysis."
+            "error": (
+                "An unexpected error occurred during image analysis: "
+                f"{str(exc)[:250]}"
+            )
         }
 
 
