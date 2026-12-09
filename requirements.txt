@@ -1,0 +1,5 @@
+streamlit>=1.40
+openpyxl>=3.1
+Pillow>=10.0
+# Optional: only needed if using the Anthropic API provider
+anthropic>=0.40
