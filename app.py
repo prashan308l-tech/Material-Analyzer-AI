@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sys
+import csv
+import io
 from pathlib import Path
 from html import escape
 from datetime import datetime
@@ -443,6 +445,165 @@ def card(label: str, value):
     )
 
 
+# ----------------------------- unit conversion helpers -----------------------------
+#
+# Pure math only -- these never touch the workbook and never convert
+# between CO2-only and CO2e figures, since that depends on GHG
+# accounting scope, not a fixed numeric factor.
+
+GJ_TO_KWH = 277.7778
+LB_TO_KG = 0.45359237
+SHORT_TON_TO_T = 0.90718474
+LB_PER_SHORT_TON_TO_KG_PER_T = LB_TO_KG / SHORT_TON_TO_T
+
+
+def energy_to_kwh_per_t(value: float, unit: str) -> float:
+    """Convert an energy-intensity value to kWh/t (canonical unit)."""
+
+    if unit == "GJ/t":
+        return value * GJ_TO_KWH
+
+    if unit == "MJ/t":
+        return value * GJ_TO_KWH / 1000
+
+    if unit == "MJ/kg":
+        # 1 MJ per kg of product is numerically the same as 1 GJ/t.
+        return value * GJ_TO_KWH
+
+    if unit == "kWh/t":
+        return value
+
+    raise ValueError(f"Unknown energy unit: {unit}")
+
+
+def carbon_to_kg_per_t(value: float, unit: str) -> float:
+    """Convert a carbon-intensity MASS value to kg/t (canonical unit).
+    This never changes or infers the GHG basis (CO2 vs CO2e) -- that
+    label is tracked separately and always echoed back as the user
+    stated it."""
+
+    if unit == "kg/t":
+        return value
+
+    if unit == "t/t":
+        return value * 1000
+
+    if unit == "g CO2 / kg product":
+        return value
+
+    if unit == "lb / short ton":
+        return value * LB_PER_SHORT_TON_TO_KG_PER_T
+
+    raise ValueError(f"Unknown carbon unit: {unit}")
+
+
+# ----------------------------- favorites & recently viewed -----------------------------
+#
+# Session-only (not persisted to disk): favorites and recently viewed
+# grades reset when the browser session ends.
+
+MAX_RECENT_GRADES = 10
+
+
+def _favorites() -> list[str]:
+
+    return st.session_state.setdefault("favorite_grades", [])
+
+
+def is_favorite(grade: str) -> bool:
+
+    return grade in _favorites()
+
+
+def toggle_favorite(grade: str) -> None:
+
+    favs = _favorites()
+
+    if grade in favs:
+        favs.remove(grade)
+    else:
+        favs.append(grade)
+
+
+def record_recent_grade(grade: str) -> None:
+
+    recent = st.session_state.setdefault("recent_grades", [])
+
+    if grade in recent:
+        recent.remove(grade)
+
+    recent.insert(0, grade)
+
+    del recent[MAX_RECENT_GRADES:]
+
+
+def go_to_grade(grade: str, target_page: str = "Material Explorer") -> None:
+    """Used by Favorites / Recent / Compare Grades buttons to jump
+    straight to a grade's full profile on Material Explorer."""
+
+    st.session_state["selected_report_grade"] = grade
+    st.session_state["_jump_page"] = target_page
+    st.session_state["_sync_select"] = True
+    st.rerun()
+
+
+# ----------------------------- CSV export helpers -----------------------------
+
+def _records_to_csv_bytes(
+    records: list[dict],
+    columns: list[str] | None = None
+) -> bytes:
+
+    if not records:
+        return b""
+
+    if columns is None:
+        columns = list(
+            dict.fromkeys(
+                k for row in records for k in row.keys()
+            )
+        )
+
+    buffer = io.StringIO()
+
+    writer = csv.DictWriter(
+        buffer,
+        fieldnames=columns,
+        extrasaction="ignore"
+    )
+
+    writer.writeheader()
+
+    for row in records:
+        writer.writerow({
+            c: clean(row.get(c), "")
+            for c in columns
+        })
+
+    # utf-8-sig so the CSV opens with correct characters in Excel.
+    return buffer.getvalue().encode("utf-8-sig")
+
+
+def csv_download_button(
+    records: list[dict],
+    columns: list[str] | None,
+    filename: str,
+    key: str,
+    label: str = "⬇️ Export CSV"
+):
+
+    if not records:
+        return
+
+    st.download_button(
+        label,
+        data=_records_to_csv_bytes(records, columns),
+        file_name=filename,
+        mime="text/csv",
+        key=key
+    )
+
+
 def get_grades() -> list[str]:
 
     rows = read_sheet("Steel_Grade_Info")
@@ -533,7 +694,19 @@ def render_grade_analysis(grade: str):
         )
         return
 
-    st.subheader(f"Material profile · {grade}")
+    record_recent_grade(grade)
+
+    header_col, star_col = st.columns([5, 1])
+
+    header_col.subheader(f"Material profile · {grade}")
+
+    if star_col.button(
+        "★ Favorited" if is_favorite(grade) else "☆ Add favorite",
+        key=f"fav_btn_{grade}",
+        help="Toggle this grade as a favorite (see the Favorites page)"
+    ):
+        toggle_favorite(grade)
+        st.rerun()
 
     a, b, c = st.columns(3)
 
@@ -805,20 +978,28 @@ with st.sidebar:
 
     st.divider()
 
+    if "_jump_page" in st.session_state:
+        st.session_state["workspace_radio"] = st.session_state.pop("_jump_page")
+
     page = st.radio(
         "WORKSPACE",
         [
             "Overview",
             "Material Explorer",
+            "Search & Filter",
+            "Compare Grades",
+            "Favorites",
             "AI Material Assistant",
             "AI Vision",
             "Manufacturing",
             "Energy Analysis",
             "Carbon Analysis",
             "Compare Routes",
+            "Unit Converter",
             "Reports & Sources"
         ],
-        label_visibility="collapsed"
+        label_visibility="collapsed",
+        key="workspace_radio"
     )
 
     st.divider()
@@ -837,6 +1018,21 @@ with st.sidebar:
             f"{len(route_rows)} route evidence records "
             f"· {len(references)} references"
         )
+
+    st.divider()
+
+    st.markdown("**QUICK ACCESS**")
+
+    _fav_count = len(st.session_state.get("favorite_grades", []))
+    _recent_count = len(st.session_state.get("recent_grades", []))
+
+    if _fav_count:
+        st.caption(f"⭐ {_fav_count} favorite grade(s) · see Favorites")
+    else:
+        st.caption("⭐ No favorites yet")
+
+    if _recent_count:
+        st.caption(f"🕑 {_recent_count} recently viewed · see Favorites")
 
     st.caption("Development build · Steel dataset")
 
@@ -976,6 +1172,13 @@ elif page == "Material Explorer":
 
     if grades:
 
+        if st.session_state.pop("_sync_select", False):
+
+            jump_grade = st.session_state.get("selected_report_grade")
+
+            if jump_grade in grades:
+                st.session_state["material_explorer_select"] = jump_grade
+
         default = (
             grades.index("AISI 4140")
             if "AISI 4140" in grades
@@ -985,7 +1188,8 @@ elif page == "Material Explorer":
         selected = st.selectbox(
             "Select or search a steel grade",
             grades,
-            index=default
+            index=default,
+            key="material_explorer_select"
         )
 
         if st.button(
@@ -1002,11 +1206,334 @@ elif page == "Material Explorer":
 
         render_grade_analysis(active)
 
+        st.divider()
+
+        active_info = get_grade(active) or {}
+
+        csv_download_button(
+            [active_info],
+            None,
+            f"{active.replace(' ', '_')}_grade_record.csv",
+            key="explorer_csv",
+            label="⬇️ Export this grade's record (CSV)"
+        )
+
     else:
 
         st.warning(
             "No steel grades were found in the workbook."
         )
+
+
+# ----------------------------- page: search & filter -----------------------------
+
+elif page == "Search & Filter":
+
+    st.title("Search & Filter")
+
+    st.markdown(
+        """
+        <p class='section-note'>
+        Filter the full steel-grade list by category and overall
+        confidence, search by name, then export or open a match.
+        </p>
+        """,
+        unsafe_allow_html=True
+    )
+
+    categories = sorted({
+        str(r.get("Category")).strip()
+        for r in steel_rows
+        if r.get("Category")
+    })
+
+    confidences = sorted({
+        str(r.get("Overall confidence")).strip()
+        for r in steel_rows
+        if r.get("Overall confidence")
+    })
+
+    f1, f2, f3 = st.columns([2, 2, 2])
+
+    search_text = f1.text_input(
+        "Search grade name",
+        key="search_text"
+    )
+
+    category_filter = f2.multiselect(
+        "Category",
+        categories,
+        key="search_category"
+    )
+
+    confidence_filter = f3.multiselect(
+        "Overall confidence",
+        confidences,
+        key="search_confidence"
+    )
+
+    filtered_rows = []
+
+    for row in steel_rows:
+
+        grade_name = str(row.get("Steel grade", ""))
+
+        if (
+            search_text
+            and search_text.strip().lower() not in grade_name.lower()
+        ):
+            continue
+
+        if (
+            category_filter
+            and str(row.get("Category", "")) not in category_filter
+        ):
+            continue
+
+        if (
+            confidence_filter
+            and str(row.get("Overall confidence", "")) not in confidence_filter
+        ):
+            continue
+
+        filtered_rows.append(row)
+
+    st.metric("Matching grades", len(filtered_rows))
+
+    display_columns = [
+        "Steel grade",
+        "Category",
+        "Governing specification",
+        "Overall confidence",
+        "Steelmaking route classification"
+    ]
+
+    table(filtered_rows, display_columns)
+
+    csv_download_button(
+        filtered_rows,
+        display_columns,
+        "filtered_steel_grades.csv",
+        key="search_csv"
+    )
+
+    st.divider()
+
+    st.subheader("Open a matching grade")
+
+    if filtered_rows:
+
+        pick = st.selectbox(
+            "Choose from the filtered results",
+            [str(r.get("Steel grade")) for r in filtered_rows],
+            key="search_pick"
+        )
+
+        if st.button(
+            "Open in Material Explorer",
+            type="primary",
+            key="search_open_btn"
+        ):
+            go_to_grade(pick)
+
+    else:
+
+        st.info(
+            "No grades match the current filters."
+        )
+
+
+# ----------------------------- page: compare grades -----------------------------
+
+elif page == "Compare Grades":
+
+    st.title("Compare Grades")
+
+    st.markdown(
+        """
+        <p class='section-note'>
+        Select two or three steel grades to view composition,
+        confidence and evidence counts side by side.
+        </p>
+        """,
+        unsafe_allow_html=True
+    )
+
+    default_pick = grades[:2] if len(grades) >= 2 else grades
+
+    chosen_grades = st.multiselect(
+        "Select 2–3 grades to compare",
+        grades,
+        default=default_pick,
+        max_selections=3,
+        key="compare_grades_pick"
+    )
+
+    if len(chosen_grades) < 2:
+
+        st.info(
+            "Select at least two grades to compare."
+        )
+
+    else:
+
+        composition_fields = [
+            "C (wt%)", "Mn (wt%)", "Si (wt%)",
+            "Cr (wt%)", "Ni (wt%)", "Mo (wt%)"
+        ]
+
+        cols = st.columns(len(chosen_grades))
+
+        comparison_rows = []
+
+        for col, g in zip(cols, chosen_grades):
+
+            info = get_grade(g) or {}
+
+            routes = grade_routes(g)
+            energy = grade_energy(g)
+            carbon = grade_carbon(g)
+
+            with col:
+
+                st.subheader(g)
+
+                if st.button(
+                    "★ Favorited" if is_favorite(g) else "☆ Favorite",
+                    key=f"cmp_fav_{g}"
+                ):
+                    toggle_favorite(g)
+                    st.rerun()
+
+                st.caption(clean(info.get("Category")))
+
+                st.metric(
+                    "Overall confidence",
+                    clean(info.get("Overall confidence"))
+                )
+
+                st.markdown("**Composition**")
+
+                for field in composition_fields:
+
+                    value = info.get(field)
+
+                    if value not in (None, "", "Not found"):
+                        st.write(f"{field}: {clean(value)}")
+
+                st.markdown("**Evidence counts**")
+
+                st.write(f"Manufacturing routes: {len(routes)}")
+                st.write(f"Grade-specific energy records: {len(energy)}")
+                st.write(f"Grade-specific carbon records: {len(carbon)}")
+
+                if st.button(
+                    "Open full profile",
+                    key=f"cmp_open_{g}"
+                ):
+                    go_to_grade(g)
+
+            comparison_rows.append({
+                "Steel grade": g,
+                "Category": clean(info.get("Category")),
+                "Overall confidence": clean(info.get("Overall confidence")),
+                "Manufacturing routes": len(routes),
+                "Grade-specific energy records": len(energy),
+                "Grade-specific carbon records": len(carbon),
+            })
+
+        st.divider()
+
+        st.subheader("Comparison table")
+
+        table(comparison_rows)
+
+        csv_download_button(
+            comparison_rows,
+            None,
+            "grade_comparison.csv",
+            key="compare_csv"
+        )
+
+
+# ----------------------------- page: favorites -----------------------------
+
+elif page == "Favorites":
+
+    st.title("Favorites & Recently Viewed")
+
+    st.markdown(
+        """
+        <p class='section-note'>
+        Grades you've starred and grades you've recently opened.
+        Kept for this browser session only.
+        </p>
+        """,
+        unsafe_allow_html=True
+    )
+
+    st.subheader("⭐ Favorites")
+
+    favs = _favorites()
+
+    if not favs:
+
+        st.info(
+            "No favorites yet. Star a grade from its profile page, "
+            "or from Compare Grades, to add it here."
+        )
+
+    else:
+
+        for g in list(favs):
+
+            fcol1, fcol2, fcol3 = st.columns([3, 1, 1])
+
+            fcol1.write(f"**{g}**")
+
+            if fcol2.button("Open", key=f"fav_open_{g}"):
+                go_to_grade(g)
+
+            if fcol3.button("Remove", key=f"fav_remove_{g}"):
+                toggle_favorite(g)
+                st.rerun()
+
+        csv_download_button(
+            [{"Steel grade": g} for g in favs],
+            None,
+            "favorite_grades.csv",
+            key="favorites_csv"
+        )
+
+    st.divider()
+
+    st.subheader("🕑 Recently viewed")
+
+    recent = st.session_state.get("recent_grades", [])
+
+    if not recent:
+
+        st.info(
+            "No grades viewed yet this session."
+        )
+
+    else:
+
+        for g in list(recent):
+
+            rcol1, rcol2 = st.columns([4, 1])
+
+            rcol1.write(g)
+
+            if rcol2.button("Open", key=f"recent_open_{g}"):
+                go_to_grade(g)
+
+        if st.button(
+            "Clear recently viewed",
+            key="clear_recent_btn"
+        ):
+            st.session_state["recent_grades"] = []
+            st.rerun()
 
 
 # ----------------------------- page: AI material assistant -----------------------------
@@ -1293,19 +1820,25 @@ elif page == "Manufacturing":
         len(filtered)
     )
 
-    table(
+    mfg_columns = [
+        "Record ID",
+        "Steel grade",
+        "Production route",
+        "Route support status",
+        "Evidence level",
+        "Region",
+        "Data scope",
+        "Source IDs",
+        "Confidence"
+    ]
+
+    table(filtered, mfg_columns)
+
+    csv_download_button(
         filtered,
-        [
-            "Record ID",
-            "Steel grade",
-            "Production route",
-            "Route support status",
-            "Evidence level",
-            "Region",
-            "Data scope",
-            "Source IDs",
-            "Confidence"
-        ]
+        mfg_columns,
+        "manufacturing_routes.csv",
+        key="manufacturing_csv"
     )
 
     with st.expander("Read full route details"):
@@ -1334,20 +1867,26 @@ elif page == "Energy Analysis":
         "Total energy in GJ/t is not interchangeable with electricity-only kWh/t."
     )
 
-    table(
+    energy_columns = [
+        "Record ID",
+        "Grade / applies to",
+        "Production route",
+        "Region",
+        "Year",
+        "Electricity (kWh/t)",
+        "Total energy (GJ/t)",
+        "Total energy (kWh/t, formula)",
+        "System boundary",
+        "Confidence"
+    ]
+
+    table(e_bench, energy_columns)
+
+    csv_download_button(
         e_bench,
-        [
-            "Record ID",
-            "Grade / applies to",
-            "Production route",
-            "Region",
-            "Year",
-            "Electricity (kWh/t)",
-            "Total energy (GJ/t)",
-            "Total energy (kWh/t, formula)",
-            "System boundary",
-            "Confidence"
-        ]
+        energy_columns,
+        "energy_benchmarks.csv",
+        key="energy_csv"
     )
 
     st.subheader("Route benchmark view")
@@ -1414,19 +1953,25 @@ elif page == "Carbon Analysis":
         "Compare only records with compatible GHG basis, units and boundaries."
     )
 
-    table(
+    carbon_columns = [
+        "Record ID",
+        "Applies to / product",
+        "Production route",
+        "Region",
+        "Year of data / reference",
+        "Carbon footprint (kg CO2e/t, formula)",
+        "GHG basis",
+        "Lifecycle boundary",
+        "Confidence"
+    ]
+
+    table(cf_bench, carbon_columns)
+
+    csv_download_button(
         cf_bench,
-        [
-            "Record ID",
-            "Applies to / product",
-            "Production route",
-            "Region",
-            "Year of data / reference",
-            "Carbon footprint (kg CO2e/t, formula)",
-            "GHG basis",
-            "Lifecycle boundary",
-            "Confidence"
-        ]
+        carbon_columns,
+        "carbon_benchmarks.csv",
+        key="carbon_csv"
     )
 
     st.subheader(
@@ -1563,24 +2108,142 @@ elif page == "Compare Routes":
 
             st.divider()
 
-        table(
+        compare_columns = [
+            "Record ID",
+            "Production route",
+            "Region",
+            "Year of data / reference",
+            "Carbon footprint (kg CO2e/t, formula)",
+            "GHG basis",
+            "Lifecycle boundary",
+            "Confidence"
+        ]
+
+        table(chosen, compare_columns)
+
+        csv_download_button(
             chosen,
-            [
-                "Record ID",
-                "Production route",
-                "Region",
-                "Year of data / reference",
-                "Carbon footprint (kg CO2e/t, formula)",
-                "GHG basis",
-                "Lifecycle boundary",
-                "Confidence"
-            ]
+            compare_columns,
+            "route_comparison.csv",
+            key="route_compare_csv"
         )
 
     else:
 
         st.info(
             "No comparable expanded-GHG route records found in the current workbook."
+        )
+
+
+# ----------------------------- page: unit converter -----------------------------
+
+elif page == "Unit Converter":
+
+    st.title("Unit Converter")
+
+    st.markdown(
+        """
+        <p class='section-note'>
+        Quick reference conversions for energy and carbon-intensity
+        units. These convert units only — they never convert between
+        CO₂-only and CO₂e figures, since that depends on GHG accounting
+        scope, not a fixed numeric factor.
+        </p>
+        """,
+        unsafe_allow_html=True
+    )
+
+    tab_energy, tab_carbon = st.tabs(
+        ["Energy intensity", "Carbon intensity"]
+    )
+
+    with tab_energy:
+
+        st.subheader("Energy per tonne of product")
+
+        ecol_in, ecol_unit = st.columns([2, 1])
+
+        energy_value = ecol_in.number_input(
+            "Value",
+            min_value=0.0,
+            value=1.0,
+            step=0.1,
+            key="energy_conv_value"
+        )
+
+        energy_unit = ecol_unit.selectbox(
+            "Unit",
+            ["GJ/t", "MJ/t", "MJ/kg", "kWh/t"],
+            key="energy_conv_unit"
+        )
+
+        kwh_per_t = energy_to_kwh_per_t(energy_value, energy_unit)
+
+        er1, er2, er3, er4 = st.columns(4)
+
+        er1.metric("GJ/t", f"{kwh_per_t / GJ_TO_KWH:.4g}")
+        er2.metric("MJ/t", f"{kwh_per_t / GJ_TO_KWH * 1000:.4g}")
+        er3.metric("MJ/kg", f"{kwh_per_t / GJ_TO_KWH:.4g}")
+        er4.metric("kWh/t", f"{kwh_per_t:.4g}")
+
+        st.caption(
+            "1 GJ = 277.7778 kWh. MJ/kg and GJ/t are numerically identical "
+            "(per tonne of product)."
+        )
+
+    with tab_carbon:
+
+        st.subheader("Mass of CO₂ (or CO₂e) per unit of product")
+
+        st.warning(
+            "This converts MASS UNITS only (kg, t, g, lb). It does NOT "
+            "convert between CO₂-only and CO₂e — those represent "
+            "different GHG accounting scopes and are not interchangeable "
+            "by a fixed factor."
+        )
+
+        ghg_basis = st.radio(
+            "What does your figure represent?",
+            ["CO2 only", "CO2e (expanded GHG basis)"],
+            horizontal=True,
+            key="carbon_conv_basis"
+        )
+
+        basis_label = (
+            "CO2" if ghg_basis.startswith("CO2 only") else "CO2e"
+        )
+
+        ccol_in, ccol_unit = st.columns([2, 1])
+
+        carbon_value = ccol_in.number_input(
+            "Value",
+            min_value=0.0,
+            value=1.0,
+            step=0.1,
+            key="carbon_conv_value"
+        )
+
+        carbon_unit = ccol_unit.selectbox(
+            "Unit",
+            ["kg/t", "t/t", "g CO2 / kg product", "lb / short ton"],
+            key="carbon_conv_unit"
+        )
+
+        kg_per_t = carbon_to_kg_per_t(carbon_value, carbon_unit)
+
+        cr1, cr2, cr3, cr4 = st.columns(4)
+
+        cr1.metric(f"kg {basis_label}/t", f"{kg_per_t:.4g}")
+        cr2.metric(f"t {basis_label}/t", f"{kg_per_t / 1000:.4g}")
+        cr3.metric(f"g {basis_label}/kg product", f"{kg_per_t:.4g}")
+        cr4.metric(
+            f"lb {basis_label}/short ton",
+            f"{kg_per_t / LB_PER_SHORT_TON_TO_KG_PER_T:.4g}"
+        )
+
+        st.caption(
+            f"Basis as entered: {ghg_basis}. This label is echoed back "
+            "exactly as selected and is never inferred or converted."
         )
 
 
