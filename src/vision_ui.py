@@ -1,4 +1,3 @@
-
 """
 vision_ui.py
 ============
@@ -8,12 +7,46 @@ No Pandas / st.dataframe is used.
 """
 
 import hashlib
+import time
 from html import escape
 
 import streamlit as st
 import vision_analyzer as va
 
 GREEN = "#198754"
+
+# Each image analysis call hits the Gemini API (billed to GEMINI_API_KEY).
+# This caps calls per browser session so a publicly deployed instance
+# can't be used to run up API cost/quota by repeated uploads.
+_RATE_LIMIT_MAX_CALLS = 20
+_RATE_LIMIT_WINDOW_SECONDS = 600  # 10 minutes
+
+
+def _rate_limit_ok(action_key: str) -> bool:
+
+    history_key = f"_rate_{action_key}"
+
+    now = time.time()
+
+    timestamps = [
+        t for t in st.session_state.get(history_key, [])
+        if now - t < _RATE_LIMIT_WINDOW_SECONDS
+    ]
+
+    if len(timestamps) >= _RATE_LIMIT_MAX_CALLS:
+
+        st.error(
+            f"Rate limit reached ({_RATE_LIMIT_MAX_CALLS} AI requests per "
+            f"{_RATE_LIMIT_WINDOW_SECONDS // 60} minutes for this session). "
+            "Please wait a few minutes and try again."
+        )
+
+        return False
+
+    timestamps.append(now)
+    st.session_state[history_key] = timestamps
+
+    return True
 
 
 # ----------------------------- HTML helpers -----------------------------
@@ -325,13 +358,15 @@ def _material_mode(grades, render_material_analysis):
         key="mat_analyze"
     ):
 
-        with st.spinner("Analyzing image with Gemini Vision..."):
+        if _rate_limit_ok("vision_material"):
 
-            st.session_state["mat_result"] = (
-                va.analyze_material_image(uploaded)
-            )
+            with st.spinner("Analyzing image with Gemini Vision..."):
 
-        st.session_state.pop("mat_linked_grade", None)
+                st.session_state["mat_result"] = (
+                    va.analyze_material_image(uploaded)
+                )
+
+            st.session_state.pop("mat_linked_grade", None)
 
     result = st.session_state.get("mat_result")
 
@@ -531,18 +566,20 @@ def _micro_mode(grades, render_material_analysis):
         key="mic_analyze"
     ):
 
-        with st.spinner(
-            "Analyzing microstructure with Gemini Vision..."
-        ):
+        if _rate_limit_ok("vision_micro"):
 
-            st.session_state["mic_result"] = (
-                va.analyze_microstructure_image(
-                    uploaded,
-                    metadata
+            with st.spinner(
+                "Analyzing microstructure with Gemini Vision..."
+            ):
+
+                st.session_state["mic_result"] = (
+                    va.analyze_microstructure_image(
+                        uploaded,
+                        metadata
+                    )
                 )
-            )
 
-        st.session_state.pop("mic_linked_grade", None)
+            st.session_state.pop("mic_linked_grade", None)
 
     result = st.session_state.get("mic_result")
 
