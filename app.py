@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import sys
@@ -30,6 +29,94 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+
+# ----------------------------- access control -----------------------------
+#
+# Every AI page in this app (AI Material Assistant, AI Vision) calls the
+# Gemini API using YOUR GEMINI_API_KEY. Without a gate here, anyone who
+# finds a publicly deployed URL for this app can use your key and run up
+# your quota / bill. Set APP_PASSWORD in .streamlit/secrets.toml (or the
+# Streamlit Cloud "Secrets" settings) to require a password before the
+# app loads. If APP_PASSWORD is not set, the app behaves exactly as
+# before (no gate) -- this is meant for when you deploy it publicly.
+
+def _require_access():
+
+    app_password = st.secrets.get("APP_PASSWORD", "")
+
+    if not app_password:
+        # No password configured -> access control is off.
+        return
+
+    if st.session_state.get("_authed"):
+        return
+
+    st.title("🌿 MaterialAI")
+    st.caption("This dashboard is password-protected.")
+
+    entered = st.text_input(
+        "Enter access password",
+        type="password",
+        key="_password_input"
+    )
+
+    if st.button("Unlock", type="primary"):
+
+        if entered == app_password:
+            st.session_state["_authed"] = True
+            st.rerun()
+        else:
+            st.error("Incorrect password.")
+
+    st.stop()
+
+
+_require_access()
+
+
+# ----------------------------- rate limiting -----------------------------
+#
+# The AI Material Assistant and AI Vision pages each make a Gemini API
+# call (billed to GEMINI_API_KEY). This caps how many such calls a single
+# browser session can make per rolling time window, to limit abuse/cost
+# if the app is exposed publicly. Local/offline use is unaffected unless
+# the cap is actually hit.
+
+import time as _time
+
+_RATE_LIMIT_MAX_CALLS = 20
+_RATE_LIMIT_WINDOW_SECONDS = 600  # 10 minutes
+
+
+def _check_rate_limit(action_key: str) -> bool:
+    """Returns True if the action is allowed; shows an error and returns
+    False if the session has exceeded the limit for this action."""
+
+    history_key = f"_rate_{action_key}"
+
+    now = _time.time()
+
+    timestamps = [
+        t for t in st.session_state.get(history_key, [])
+        if now - t < _RATE_LIMIT_WINDOW_SECONDS
+    ]
+
+    if len(timestamps) >= _RATE_LIMIT_MAX_CALLS:
+
+        st.error(
+            f"Rate limit reached ({_RATE_LIMIT_MAX_CALLS} AI requests per "
+            f"{_RATE_LIMIT_WINDOW_SECONDS // 60} minutes for this session). "
+            "Please wait a few minutes and try again."
+        )
+
+        return False
+
+    timestamps.append(now)
+    st.session_state[history_key] = timestamps
+
+    return True
+
 
 GREEN = "#168653"
 DARK = "#18352A"
@@ -1016,7 +1103,8 @@ elif page == "AI Material Assistant":
                     "manufacturing process, energy consumption and carbon footprint. "
                     "Clearly distinguish grade-specific evidence from industry benchmarks."
                 ),
-                height=120
+                height=120,
+                max_chars=2000
             )
 
             submitted = st.form_submit_button(
@@ -1038,6 +1126,10 @@ elif page == "AI Material Assistant":
                 st.error(
                     "Please start Ollama and try again."
                 )
+
+            elif not _check_rate_limit("material_assistant"):
+
+                pass
 
             else:
 
